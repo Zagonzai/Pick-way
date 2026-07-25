@@ -68,6 +68,29 @@ const INSTRUMENTS   = ["ES","NQ","YM","RTY"];
 const BASE_PRICES   = {ES:5280,NQ:18420,YM:39800,RTY:2080};
 const VOLATILITY    = {ES:8,NQ:25,YM:60,RTY:6};
 
+// ─── PRICE ACTION PLAYBACK ──────────────────────────────────────────────────
+// Between every reaction candle the market keeps breathing: CONTEXT_CANDLES_BETWEEN
+// context candles animate open→close so the player reads real price action flowing
+// into each decision point. The same block also plays as a lead-in before round 1.
+//
+// Playback pace is derived from candleDuration, so it always feels proportional to
+// the timeframe the player chose in the lobby — a 1 MIN match moves quickly, a
+// 5 MIN match is slow and deliberate. The final two candles of each block slow
+// down as the reaction candle approaches, then a flat breath pause before it opens.
+//
+// This time is ADDITIVE: the lobby's Match Duration card still promises
+// candleDuration × reaction candles, which remains the reaction time only.
+const CONTEXT_CANDLES_BETWEEN = 5;
+const BREATH_PAUSE_MS = 500; // flat, regardless of timeframe
+
+// candlesUntilReaction counts the current candle itself: 1 = the last one before
+// the reaction candle, 2 = second to last, 3+ = normal cruising speed.
+function contextCandleMs(candleDurationSecs, candlesUntilReaction) {
+  if (candlesUntilReaction <= 1) return candleDurationSecs * 0.75 * 1000; // approach, 1 out
+  if (candlesUntilReaction === 2) return (candleDurationSecs / 2) * 1000;  // approach, 2 out
+  return (candleDurationSecs / 4) * 1000;                                  // cruising
+}
+
 function formatDuration(s) {
   if (s < 60) return `${s}s`;
   const m = Math.floor(s/60), r = Math.round(s%60);
@@ -227,7 +250,9 @@ function BottomNav({active, onNav}) {
 
 // subCandles: completed sub-candles inside current primary candle (context TF view)
 // activeSubCandle: the currently forming sub-candle (context TF view)
-function BattleChart({historyCandles, activeCandle, animClose, subCandles, activeSubCandle}) {
+// showReactMarker: true only when the forming candle is the one being scored. Context
+// candles during playback form the same way but carry no REACT badge or pulsing box.
+function BattleChart({historyCandles, activeCandle, animClose, subCandles, activeSubCandle, showReactMarker=true}) {
   const scrollRef = useRef(null);
   const [containerW, setContainerW] = useState(360);
   const H=250, PAD=8;
@@ -304,18 +329,18 @@ function BattleChart({historyCandles, activeCandle, animClose, subCandles, activ
     const bH = Math.max(toY(Math.min(c.open,c.close))-bTop, 1.5);
     return (
       <g key={`c-${slotIdx}`}>
-        {isActive && <rect x={realIdx*SLOT_W} y={0} width={SLOT_W} height={H} fill={T.teal+"06"}/>}
-        {isActive && <rect x={realIdx*SLOT_W} y={0} width={SLOT_W} height={H} fill="none" stroke={T.teal+"20"} strokeWidth={1}/>}
+        {isActive && showReactMarker && <rect x={realIdx*SLOT_W} y={0} width={SLOT_W} height={H} fill={T.teal+"06"}/>}
+        {isActive && showReactMarker && <rect x={realIdx*SLOT_W} y={0} width={SLOT_W} height={H} fill="none" stroke={T.teal+"20"} strokeWidth={1}/>}
         {isSub && <rect x={realIdx*SLOT_W} y={0} width={SLOT_W} height={H} fill={T.teal+"03"}/>}
         <line x1={x} x2={x} y1={toY(c.high)} y2={toY(c.low)} stroke={color+opacity} strokeWidth={1.5}/>
         <rect x={x-candleW/2} y={bTop} width={candleW} height={bH} fill={color+opacity} rx={1}/>
-        {isActive && (
+        {isActive && showReactMarker && (
           <rect x={x-candleW/2-2} y={bTop-2} width={candleW+4} height={bH+4}
             fill="none" stroke={T.teal} strokeWidth={1} strokeDasharray="3,2" rx={2}>
             <animate attributeName="stroke-opacity" values="0.8;0.1;0.8" dur="1.2s" repeatCount="indefinite"/>
           </rect>
         )}
-        {isActive && <text x={x} y={H-3} textAnchor="middle" fill={T.teal+"55"} fontSize={7} fontWeight={700}>REACT</text>}
+        {isActive && showReactMarker && <text x={x} y={H-3} textAnchor="middle" fill={T.teal+"55"} fontSize={7} fontWeight={700}>REACT</text>}
       </g>
     );
   };
@@ -1063,6 +1088,12 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
   const [flashMsg, setFlashMsg] = useState(null);
   const [countdownVal, setCountdownVal] = useState(3);
 
+  // ─── PLAYBACK STATE ──────────────────────────────────────────────────────
+  const [activeIsReaction, setActiveIsReaction] = useState(false); // is the forming candle the scored one?
+  const [breathing, setBreathing] = useState(false); // brief still moment right before a reaction candle opens
+  const [contextDurMs, setContextDurMs] = useState(5000); // animation budget for the current context candle
+  const [contextRemaining, setContextRemaining] = useState(0); // context candles left before the reaction candle
+
   const timerRef = useRef(null);
   const closeIntervalRef = useRef(null); // separate interval for the "closing" phase countdown — must not share timerRef
   const animRef = useRef(null);
@@ -1074,6 +1105,9 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
   const timerStartedRef = useRef(false); // guards against resolving on a stale timer===0 from the previous round
   const closeTimerStartedRef = useRef(false); // same guard, but for the "closing" phase countdown
   const closingGuardTimeoutRef = useRef(null);
+  const contextTimeoutRef = useRef(null); // drives the context-candle playback chain
+  const contextRemainingRef = useRef(0);  // context candles left in the current block, including the one forming
+  const contextRunningRef = useRef(false); // guards against double-starting the playback chain
 
   // ─── STATE MIRROR REFS ───────────────────────────────────────────────────
   // resolveRound previously read these values directly from the closure of a
@@ -1100,6 +1134,7 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
   const activeInstRef   = useRef("NQ"); activeInstRef.current   = activeInst;
   const sess30sRef      = useRef([]);   sess30sRef.current      = sess30s;
   const modeRef         = useRef("ghost"); modeRef.current      = mode;
+  const screenRef       = useRef("home"); screenRef.current      = screen;
   const rewardWalletRef = useRef(initialWallet); rewardWalletRef.current = rewardWallet;
   const onMatchSavedRef = useRef(onMatchSaved);  onMatchSavedRef.current = onMatchSaved;
 
@@ -1123,18 +1158,20 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
     return {hist: aggregate(sess.slice(0, offset+primBars), vtf).slice(-39), active:null, subCandles:[], activeSubCandle:null};
   }, []);
 
-  const applyDisplay = useCallback((sess, offset, primTF, vtf) => {
+  // hideActive: during the breath pause the just-closed context candle is already in
+  // history, but the reaction candle has not opened yet — the chart sits still.
+  const applyDisplay = useCallback((sess, offset, primTF, vtf, hideActive=false) => {
     const {hist, active, subCandles: sc, activeSubCandle: asc} = buildDisplay(sess, offset, primTF, vtf);
     setHistCandles(hist);
-    setActiveCandle(active);
+    setActiveCandle(hideActive ? null : active);
     setSubCandles(sc);
-    setActiveSubCandle(asc);
+    setActiveSubCandle(hideActive ? null : asc);
   }, [buildDisplay]);
 
   useEffect(() => {
     if (!sess30s.length || !activeTFObj) return;
-    applyDisplay(sess30s, primOffset, activeTFObj, viewTF);
-  }, [viewTF, sess30s, primOffset, activeTFObj, applyDisplay]);
+    applyDisplay(sess30s, primOffset, activeTFObj, viewTF, breathing);
+  }, [viewTF, sess30s, primOffset, activeTFObj, breathing, applyDisplay]);
 
   // FIX: smooth animation — gentle sine wave, continues after submission
   // Stops only when activeCandle is set to null (after result)
@@ -1148,23 +1185,32 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
     const range = Math.abs(activeCandle.high - activeCandle.low) || 1;
     const targetDelta = activeCandle.close - open;
     const startTime = Date.now();
+    // A reaction candle drifts on a long 28s ramp and never fully arrives — its real
+    // close is only revealed when the round resolves. A context candle has to complete
+    // inside its allotted playback budget, so it ramps to 100% and its wobble damps out
+    // as it goes, landing exactly on the true close right as the next candle opens.
+    const rampSecs    = activeIsReaction ? 28 : Math.max(contextDurMs / 1000, 0.2);
+    const maxProgress = activeIsReaction ? 0.93 : 1;
     setAnimClose(open);
     animRef.current = setInterval(() => {
       const elapsed = (Date.now() - startTime) / 1000;
-      const progress = Math.min(elapsed / 28, 0.93);
+      const progress = Math.min(elapsed / rampSecs, maxProgress);
       const base = open + targetDelta * progress;
-      const osc = range * 0.055 * Math.sin(elapsed * 1.1);
-      const noise = (Math.random() - 0.5) * range * 0.018;
+      const settle = activeIsReaction ? 1 : Math.max(0, 1 - progress);
+      const osc = range * 0.055 * Math.sin(elapsed * 1.1) * settle;
+      const noise = (Math.random() - 0.5) * range * 0.018 * settle;
       setAnimClose(+(base + osc + noise).toFixed(2));
     }, 120);
     return () => clearInterval(animRef.current);
-  }, [activeCandle, screen]);
+  }, [activeCandle, screen, activeIsReaction, contextDurMs]);
 
   const startBattle = useCallback(() => {
     const primBars = barsFor(tfObj.id);
-    // Generate enough pre-match history so the chart always shows 39 candles from round 1
-    const needed = primBars * (selCount + 45);
-    const sess = genSession30s(selInst, needed + 20);
+    // The session has to cover the whole playback sequence, not just the reaction
+    // candles: 39 candles of pre-match history, a lead-in block, every reaction
+    // candle, and a context block between each pair of them.
+    const seqCandles = 39 + CONTEXT_CANDLES_BETWEEN + selCount + (selCount - 1) * CONTEXT_CANDLES_BETWEEN;
+    const sess = genSession30s(selInst, primBars * (seqCandles + 10) + 20);
     const initOff = primBars * 39; // 39 candles of history exist before the match starts
     setSess30s(sess);
     setPrimOffset(initOff);
@@ -1180,7 +1226,16 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
     setPlayerBank(100); setAiBank(100);
     setPlayerPoints(0); setAiPoints(0);
     setRoundIndex(0); setRoundLog([]);
-    setPhase("reacting"); setTimer(winObj.seconds); setCloseTimer(0);
+    // The match opens on a lead-in block of context candles rather than dropping the
+    // player straight onto a decision — same block that plays between every round.
+    setPhase("context"); setTimer(winObj.seconds); setCloseTimer(0);
+    contextRemainingRef.current = CONTEXT_CANDLES_BETWEEN;
+    contextRunningRef.current = false;
+    clearTimeout(contextTimeoutRef.current);
+    setActiveIsReaction(false);
+    setBreathing(false);
+    setContextRemaining(CONTEXT_CANDLES_BETWEEN);
+    setContextDurMs(contextCandleMs(tfObj.candleDuration, CONTEXT_CANDLES_BETWEEN));
     timerAtSubmit.current = winObj.seconds;
     setSelectedDir(null); setSelectedRisk(10); setSelectedRR(1);
     setSubmitted(false); setAnimClose(null);
@@ -1194,6 +1249,63 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
     const t = setInterval(() => { c--; setCountdownVal(c); if (c<=0){clearInterval(t);setScreen("battle");} }, 1000);
     return () => clearInterval(t);
   }, [screen]);
+
+  // ─── PRICE ACTION PLAYBACK DRIVER ────────────────────────────────────────
+  // Walks the chart through one block of context candles, then hands control to the
+  // reaction phase. Each candle animates for its own budget, the last two slowing as
+  // the decision point approaches, then a flat breath pause before the reaction
+  // candle opens. Nothing here touches scoring, bankroll or the round timers — it
+  // only advances primOffset, which is what the chart already renders from.
+  useEffect(() => {
+    if (screen !== "battle" || phase !== "context") return;
+    if (contextRunningRef.current) return; // chain already walking this block
+    contextRunningRef.current = true;
+
+    const step = () => {
+      if (screenRef.current !== "battle") return;
+      const remaining = contextRemainingRef.current;
+
+      if (remaining <= 0) {
+        // Block finished. Hold the chart still for a beat — the last context candle is
+        // already in history — then open the reaction candle and start the round.
+        setBreathing(true);
+        setActiveIsReaction(true);
+        contextTimeoutRef.current = setTimeout(() => {
+          if (screenRef.current !== "battle") return;
+          contextRunningRef.current = false;
+          setBreathing(false);
+          setPhase("reacting");
+        }, BREATH_PAUSE_MS);
+        return;
+      }
+
+      const durMs = contextCandleMs(candleDurationRef.current, remaining);
+      setContextDurMs(durMs);
+      setContextRemaining(remaining);
+      contextTimeoutRef.current = setTimeout(() => {
+        if (screenRef.current !== "battle") return;
+        // This candle just closed: it rolls into history and the next one opens.
+        contextRemainingRef.current = remaining - 1;
+        setPrimOffset(o => o + barsFor(activeTFObjRef.current.id));
+        step();
+      }, durMs);
+    };
+
+    step();
+    return () => {
+      clearTimeout(contextTimeoutRef.current);
+      contextRunningRef.current = false;
+    };
+  }, [phase, screen]);
+
+  // Leaving the battle screen mid-playback must not leave a timeout chain running.
+  useEffect(() => () => {
+    clearTimeout(contextTimeoutRef.current);
+    clearTimeout(closingGuardTimeoutRef.current);
+    clearInterval(timerRef.current);
+    clearInterval(closeIntervalRef.current);
+    clearInterval(animRef.current);
+  }, []);
 
   useEffect(() => {
     if (screen !== "battle" || phase !== "reacting") return;
@@ -1421,7 +1533,15 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
       submittedRef.current = false;
       timerAtSubmit.current = curReactSecs;
       setCloseTimer(0);
-      setPhase("reacting");
+      // Rather than dropping straight onto the next decision, let the market breathe:
+      // play a fresh block of context candles up to the next reaction candle.
+      contextRemainingRef.current = CONTEXT_CANDLES_BETWEEN;
+      contextRunningRef.current = false;
+      setActiveIsReaction(false);
+      setBreathing(false);
+      setContextRemaining(CONTEXT_CANDLES_BETWEEN);
+      setContextDurMs(contextCandleMs(curTFObj.candleDuration, CONTEXT_CANDLES_BETWEEN));
+      setPhase("context");
     }, 1800);
   }, [applyDisplay]);
 
@@ -1431,6 +1551,7 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
   // this preserves the timeout's true length regardless of how fast the player reacts.
   const handleSubmit = () => {
     if (submittedRef.current || !selectedDir) return;
+    if (phaseRef.current !== "reacting") return; // no locking in during context playback
     timerAtSubmit.current = timer;
     submittedRef.current = true;
     setSubmitted(true);
@@ -1441,6 +1562,7 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
   const timerColor = timer<=3?T.orange:timer<=Math.floor(reactionSecs*0.35)?"#f0a030":T.teal;
   const isClosing = phase==="closing"; // candle's reaction window ended, waiting out the rest of its real-time duration
   const isResolving = phase==="resolving" || isClosing; // hides reaction controls during both phases
+  const isContext = phase==="context"; // context candles playing — controls visible but inert
   const closeTimerPct = candleDurationSecs>reactionSecs ? (closeTimer/(candleDurationSecs-reactionSecs))*100 : 0;
   const allViewTabs = activeTFObj ? [activeTFObj.id, ...activeTFObj.contextViews] : [];
 
@@ -1590,7 +1712,7 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
           )}
 
           <div style={{marginBottom:7}}>
-            <BattleChart historyCandles={histCandles} activeCandle={activeCandle} animClose={animClose} subCandles={subCandles} activeSubCandle={activeSubCandle}/>
+            <BattleChart historyCandles={histCandles} activeCandle={activeCandle} animClose={animClose} subCandles={subCandles} activeSubCandle={activeSubCandle} showReactMarker={activeIsReaction}/>
           </div>
 
           {(() => {
@@ -1599,8 +1721,13 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
             // window is just the first portion of it, followed by the "closing" wait — so total
             // match seconds = candleDurationSecs * totalRounds. This matches exactly what the
             // lobby's Match Duration card promised before the match started.
+            // Context playback is additive bonus time, so the match clock holds steady
+            // through it — it only ever counts reaction-candle time, exactly what the
+            // lobby's Match Duration card promised.
             const totalMatchSecs = candleDurationSecs * totalRounds;
-            const elapsedInCurrentRound = isClosing
+            const elapsedInCurrentRound = isContext
+              ? 0
+              : isClosing
               ? reactionSecs + (Math.max(0, candleDurationSecs-reactionSecs) - closeTimer)
               : (reactionSecs - timer);
             const elapsedSecs = (roundIndex * candleDurationSecs) + elapsedInCurrentRound;
@@ -1613,14 +1740,17 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
                 <div style={{background:T.card,border:`1px solid ${T.line}`,borderRadius:8,padding:"4px 12px"}}>
                   <span style={{fontSize:17,fontWeight:800,color:T.white,fontFamily:MONO}}>{matchTimeLabel}</span>
                 </div>
-                {!isResolving && <div style={{fontSize:22,fontWeight:800,color:timerColor,fontFamily:MONO}}>{timer}s</div>}
+                {isContext && <div style={{fontSize:22,fontWeight:800,color:T.muted,fontFamily:MONO}}>—</div>}
+                {!isResolving && !isContext && <div style={{fontSize:22,fontWeight:800,color:timerColor,fontFamily:MONO}}>{timer}s</div>}
                 {isClosing && <div style={{fontSize:22,fontWeight:800,color:T.dim,fontFamily:MONO}}>{closeTimer}s</div>}
               </div>
             );
           })()}
 
           <div style={{height:3,background:T.line,borderRadius:2,overflow:"hidden",marginBottom:10}}>
-            {!isResolving
+            {isContext
+              ? <div style={{height:"100%",width:"100%",background:T.line,borderRadius:2}}/>
+              : !isResolving
               ? <div style={{height:"100%",width:`${timerPct}%`,background:timerColor,borderRadius:2,transition:"width 1s linear,background 0.3s"}}/>
               : isClosing
                 ? <div style={{height:"100%",width:`${closeTimerPct}%`,background:T.dim,borderRadius:2,transition:"width 1s linear"}}/>
@@ -1628,7 +1758,16 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
             }
           </div>
 
-          {!isResolving && !submitted && (
+          {isContext && (
+            <div style={{fontSize:11,color:T.muted,marginBottom:10,textAlign:"center"}}>
+              Watching price action…
+              <span style={{display:"block",fontSize:10,color:T.muted,marginTop:2,opacity:0.75}}>
+                Your candle opens in {Math.max(contextRemaining, 1)} {contextRemaining === 1 ? "candle" : "candles"}
+              </span>
+            </div>
+          )}
+
+          {!isResolving && !isContext && !submitted && (
             <div style={{fontSize:11,color:T.dim,marginBottom:10,textAlign:"center"}}>
               Candle open — <span style={{color:timerColor,fontWeight:700}}>{timer}s</span> to react — <strong style={{color:T.sub}}>Green or Red?</strong>
               <span style={{display:"block",fontSize:10,color:T.muted,marginTop:2}}>React faster to earn more speed points ⚡</span>
@@ -1655,24 +1794,26 @@ export default function PickawayApp({profile, initialWallet=0, initialHistory=[]
           )}
 
           {!isResolving && !submitted && (
-            <div style={{animation:"fadeIn 0.3s ease"}}>
+            // During context playback the controls stay in place so the layout never
+            // jumps, but they are dimmed and inert until the reaction candle opens.
+            <div style={{animation:"fadeIn 0.3s ease",opacity:isContext?0.3:1,pointerEvents:isContext?"none":"auto",transition:"opacity 0.3s ease"}} aria-hidden={isContext}>
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:10}}>
-                <button onClick={()=>setSelectedDir("green")} style={{padding:"16px",borderRadius:10,border:`2px solid ${selectedDir==="green"?T.teal:T.line}`,background:selectedDir==="green"?`${T.teal}12`:T.card,color:selectedDir==="green"?T.teal:T.muted,fontWeight:900,fontSize:15,boxShadow:selectedDir==="green"?T.glow:"none"}}>▲ GREEN</button>
-                <button onClick={()=>setSelectedDir("red")} style={{padding:"16px",borderRadius:10,border:`2px solid ${selectedDir==="red"?T.orange:T.line}`,background:selectedDir==="red"?`${T.orange}12`:T.card,color:selectedDir==="red"?T.orange:T.muted,fontWeight:900,fontSize:15,boxShadow:selectedDir==="red"?`0 0 14px ${T.orange}40`:"none"}}>▼ RED</button>
+                <button onClick={()=>setSelectedDir("green")} disabled={isContext} style={{padding:"16px",borderRadius:10,border:`2px solid ${selectedDir==="green"?T.teal:T.line}`,background:selectedDir==="green"?`${T.teal}12`:T.card,color:selectedDir==="green"?T.teal:T.muted,fontWeight:900,fontSize:15,boxShadow:selectedDir==="green"?T.glow:"none"}}>▲ GREEN</button>
+                <button onClick={()=>setSelectedDir("red")} disabled={isContext} style={{padding:"16px",borderRadius:10,border:`2px solid ${selectedDir==="red"?T.orange:T.line}`,background:selectedDir==="red"?`${T.orange}12`:T.card,color:selectedDir==="red"?T.orange:T.muted,fontWeight:900,fontSize:15,boxShadow:selectedDir==="red"?`0 0 14px ${T.orange}40`:"none"}}>▼ RED</button>
               </div>
               <div style={{marginBottom:10}}>
                 <SectionLabel>Risk Amount</SectionLabel>
                 <div style={{display:"flex",gap:5}}>
-                  {RISK_OPTIONS.map(r=><button key={r} onClick={()=>setSelectedRisk(r)} style={{flex:1,padding:"9px 2px",borderRadius:8,border:`1px solid ${selectedRisk===r?T.teal:T.line}`,background:selectedRisk===r?`${T.teal}14`:T.card,color:selectedRisk===r?T.teal:T.muted,fontWeight:700,fontSize:11,fontFamily:MONO}}>${r}</button>)}
+                  {RISK_OPTIONS.map(r=><button key={r} onClick={()=>setSelectedRisk(r)} disabled={isContext} style={{flex:1,padding:"9px 2px",borderRadius:8,border:`1px solid ${selectedRisk===r?T.teal:T.line}`,background:selectedRisk===r?`${T.teal}14`:T.card,color:selectedRisk===r?T.teal:T.muted,fontWeight:700,fontSize:11,fontFamily:MONO}}>${r}</button>)}
                 </div>
               </div>
               <div style={{marginBottom:12}}>
                 <SectionLabel>Risk : Reward</SectionLabel>
                 <div style={{display:"flex",gap:5}}>
-                  {RR_OPTIONS.map((rr,i)=><button key={i} onClick={()=>setSelectedRR(i)} style={{flex:1,padding:"9px 4px",borderRadius:8,border:`1px solid ${selectedRR===i?T.teal:T.line}`,background:selectedRR===i?`${T.teal}14`:T.card,color:selectedRR===i?T.teal:T.muted,fontWeight:700,fontSize:11,textAlign:"center"}}><div style={{fontFamily:MONO}}>{rr.label}</div><div style={{fontSize:9,marginTop:2,fontFamily:MONO,color:selectedRR===i?`${T.teal}60`:T.line}}>+${selectedRisk*rr.multiplier}</div></button>)}
+                  {RR_OPTIONS.map((rr,i)=><button key={i} onClick={()=>setSelectedRR(i)} disabled={isContext} style={{flex:1,padding:"9px 4px",borderRadius:8,border:`1px solid ${selectedRR===i?T.teal:T.line}`,background:selectedRR===i?`${T.teal}14`:T.card,color:selectedRR===i?T.teal:T.muted,fontWeight:700,fontSize:11,textAlign:"center"}}><div style={{fontFamily:MONO}}>{rr.label}</div><div style={{fontSize:9,marginTop:2,fontFamily:MONO,color:selectedRR===i?`${T.teal}60`:T.line}}>+${selectedRisk*rr.multiplier}</div></button>)}
                 </div>
               </div>
-              <button onClick={handleSubmit} disabled={!selectedDir} style={{width:"100%",padding:"15px",borderRadius:10,border:selectedDir?`1.5px solid ${T.teal}`:`1px solid ${T.line}`,background:selectedDir?`${T.teal}0c`:T.card,color:selectedDir?T.white:T.muted,fontWeight:800,fontSize:14,letterSpacing:2,boxShadow:selectedDir?T.glow:"none"}}>
+              <button onClick={handleSubmit} disabled={!selectedDir || isContext} style={{width:"100%",padding:"15px",borderRadius:10,border:selectedDir&&!isContext?`1.5px solid ${T.teal}`:`1px solid ${T.line}`,background:selectedDir&&!isContext?`${T.teal}0c`:T.card,color:selectedDir&&!isContext?T.white:T.muted,fontWeight:800,fontSize:14,letterSpacing:2,boxShadow:selectedDir&&!isContext?T.glow:"none"}}>
                 LOCK IN REACTION
               </button>
             </div>
